@@ -338,14 +338,27 @@ struct TileView: View {
         .brightness(hover && !tile.container && !isGroup ? 0.07 : 0)
         .contentShape(shape)
         .onHover { hover = $0 }
-        .help(isGroup ? groupHelp : "\(tile.node.path)\n\(fmtSize(tile.node.size))")
+        .help(helpText)
         .onTapGesture(count: 2) { if !isGroup { app.activate(tile.node) } }
         .onTapGesture { if isGroup { showGroup.toggle() } else { app.select(tile.node) } }
         .contextMenu { if !isGroup { NodeMenu(node: tile.node) } }
         .popover(isPresented: $showGroup, attachmentAnchor: .point(.center), arrowEdge: .bottom) { GroupList(group: tile.node, close: { showGroup = false }) }
         .popover(isPresented: detailBinding, attachmentAnchor: .point(.center), arrowEdge: .bottom) { DetailCard(node: tile.node, onClose: { app.selected = nil }) }
+        .popover(isPresented: askBinding, attachmentAnchor: .point(.center), arrowEdge: .bottom) { if let st = ai.ask { AskPopover(st: st) } }
         .offset(x: r.minX, y: r.minY)
         .transition(.scale(scale: 0.9).combined(with: .opacity))
+    }
+
+    private var helpText: String {
+        if isGroup { return groupHelp }
+        var t = tile.node.path + "\n" + fmtSize(tile.node.size)
+        if let a = ai.answers[tile.node.path] { t += "\n\n✨ " + a }
+        return t
+    }
+
+    private var askBinding: Binding<Bool> {
+        Binding(get: { ai.ask?.node.id == tile.node.id },
+                set: { if !$0, ai.ask?.node.id == tile.node.id { ai.closeAsk() } })
     }
 
     private var detailBinding: Binding<Bool> {
@@ -443,9 +456,16 @@ struct GroupList: View {
 
 struct NodeMenu: View {
     @EnvironmentObject var app: AppState
+    @EnvironmentObject var ai: AIState
     let node: FileNode
     var body: some View {
         let v = Safety.shared.verdict(for: node)
+        if node.isDir && !node.isAggregate {
+            Button("Что в этой папке?") { ai.askAbout(node) }
+                .disabled(!ai.canAsk)
+            if !ai.isReady { Text("Нужен агент: CLI или API-ключ в настройках ИИ") }
+            Divider()
+        }
         if node.isDir && !node.isAggregate && !node.children.isEmpty {
             Button("Открыть внутри приложения") { app.zoom(to: node) }
         }

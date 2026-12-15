@@ -150,9 +150,30 @@ struct AgentError: LocalizedError {
 
 // MARK: - Вызов агентов
 
+struct TokenUsage: Equatable {
+    var input = 0          // всего входных (включая кэш)
+    var cached = 0
+    var output = 0
+    var cost: Double?
+    var estimated = false
+    var total: Int { input + output }
+}
+
 enum AgentIO {
+    /// Урезанный запуск Claude Code: без MCP, скиллов, плагинов и пользовательских настроек.
+    /// Пустой вызов с вашими настройками стоит ~90 тыс. токенов контекста, так — меньше тысячи.
+    static let claudeLean = ["-p", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence",
+                             "--setting-sources", "", "--system-prompt", "You are a concise assistant embedded in a disk-usage app."]
+
     static func call(kind: AgentKind, prompt: String, deep: Bool, scope: URL, exe: String?,
                      key: String?, model: String, shellPATH: String) async throws -> String {
+        try await run(kind: kind, prompt: prompt, deep: deep, scope: scope, exe: exe, key: key, model: model,
+                      shellPATH: shellPATH, maxOutput: 4096, measure: false).0
+    }
+
+    /// measure — просим у агента машинный вывод с расходом токенов.
+    static func run(kind: AgentKind, prompt: String, deep: Bool, scope: URL, exe: String?, key: String?, model: String,
+                    shellPATH: String, maxOutput: Int, measure: Bool) async throws -> (String, TokenUsage?) {
         let env = shellPATH.isEmpty ? [:] : ["PATH": shellPATH]
         let sandbox = FileManager.default.temporaryDirectory.appendingPathComponent("spacelens-agent", isDirectory: true)
         try? FileManager.default.createDirectory(at: sandbox, withIntermediateDirectories: true)
@@ -162,26 +183,61 @@ enum AgentIO {
         case .claudeCLI:
             guard let exe else { throw AgentError(message: "Claude Code не найден в системе.") }
             // Без deep — все инструменты отключены. С deep — только чтение.
-            let args = ["-p", "--output-format", "text", "--tools", deep ? "Read,Glob,Grep" : ""]
+            var args = claudeLean + ["--tools", deep ? "Read,Glob,Grep" : ""]
+            args += ["--output-format", measure ? "json" : "text"]
             let r = try await Proc.run(exe, args, stdin: prompt, cwd: cwd, env: env, timeout: 300)
-            return try check(r, "Claude Code")
+            let out = try check(r, "Claude Code")
+            guard measure else { return (out, nil) }
+            guard let d = out.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+            else { return (out, nil) }
+            let u = j["usage"] as? [String: Any] ?? [:]
+            func n(_ k: String) -> Int { (u[k] as? Int) ?? 0 }
+            let cached = n("cache_read_input_tokens")
+            let usage = TokenUsage(input: n("input_tokens") + n("cache_creation_input_tokens") + cached, cached: cached,
+                                   output: n("output_tokens"), cost: j["total_cost_usd"] as? Double)
+            return (j["result"] as? String ?? "", usage)
 
         case .codexCLI:
             guard let exe else { throw AgentError(message: "Codex не найден в системе.") }
             let outFile = sandbox.appendingPathComponent("last-\(UUID().uuidString).txt")
-            let args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
-                        "--color", "never", "-C", cwd.path, "-o", outFile.path, "-"]
+            var args = ["exec", "--sandbox", "read-only", "--skip-git-repo-check", "--ephemeral",
+                        "--color", "never", "-C", cwd.path, "-o", outFile.path]
+            if measure { args.append("--json") }
+            args.append("-")
             let r = try await Proc.run(exe, args, stdin: prompt, cwd: cwd, env: env, timeout: 300)
             defer { try? FileManager.default.removeItem(at: outFile) }
             if r.status != 0 { throw AgentError(message: "Codex завершился с ошибкой: \(tail(r.err))") }
-            if let t = try? String(contentsOf: outFile, encoding: .utf8), !t.isEmpty { return t }
-            return r.out
+            var usage: TokenUsage?
+            if measure {
+                for line in r.out.split(separator: "\n") {
+                    guard let d = line.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                          j["type"] as? String == "turn.completed", let u = j["usage"] as? [String: Any] else { continue }
+                    usage = TokenUsage(input: u["input_tokens"] as? Int ?? 0, cached: u["cached_input_tokens"] as? Int ?? 0,
+                                       output: (u["output_tokens"] as? Int ?? 0) + (u["reasoning_output_tokens"] as? Int ?? 0))
+                }
+            }
+            if let t = try? String(contentsOf: outFile, encoding: .utf8), !t.isEmpty { return (t, usage) }
+            return (r.out, usage)
 
         case .geminiCLI:
             guard let exe else { throw AgentError(message: "Gemini CLI не найден в системе.") }
-            let r = try await Proc.run(exe, ["-p", "Follow the instructions given on stdin. Answer with the JSON only."],
-                                       stdin: prompt, cwd: cwd, env: env, timeout: 300)
-            return try check(r, "Gemini CLI")
+            var args = ["-p", "Follow the instructions given on stdin. Answer with the JSON only."]
+            if measure { args = ["-p", "Follow the instructions given on stdin.", "--output-format", "json"] }
+            let r = try await Proc.run(exe, args, stdin: prompt, cwd: cwd, env: env, timeout: 300)
+            let out = try check(r, "Gemini CLI")
+            guard measure, let d = out.data(using: .utf8), let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+            else { return (out, nil) }
+            var usage: TokenUsage?
+            if let models = (j["stats"] as? [String: Any])?["models"] as? [String: Any] {
+                var u = TokenUsage()
+                for (_, m) in models {
+                    let t = (m as? [String: Any])?["tokens"] as? [String: Any] ?? [:]
+                    u.input += t["prompt"] as? Int ?? 0; u.cached += t["cached"] as? Int ?? 0
+                    u.output += (t["candidates"] as? Int ?? 0) + (t["thoughts"] as? Int ?? 0)
+                }
+                usage = u
+            }
+            return (j["response"] as? String ?? out, usage)
 
         case .anthropicAPI:
             guard let key, !key.isEmpty else { throw AgentError(message: "Сначала вставьте API-ключ Anthropic.") }
@@ -191,7 +247,7 @@ enum AgentIO {
             req.setValue(key, forHTTPHeaderField: "x-api-key")
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
             req.setValue("application/json", forHTTPHeaderField: "content-type")
-            let body: [String: Any] = ["model": model, "max_tokens": 4096,
+            let body: [String: Any] = ["model": model, "max_tokens": maxOutput,
                                        "messages": [["role": "user", "content": prompt]]]
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -201,7 +257,11 @@ enum AgentIO {
                 throw AgentError(message: "Anthropic API: \(msg)")
             }
             let parts = (json?["content"] as? [[String: Any]]) ?? []
-            return parts.compactMap { $0["text"] as? String }.joined()
+            let u = json?["usage"] as? [String: Any] ?? [:]
+            let cached = (u["cache_read_input_tokens"] as? Int) ?? 0
+            let usage = TokenUsage(input: (u["input_tokens"] as? Int ?? 0) + (u["cache_creation_input_tokens"] as? Int ?? 0) + cached,
+                                   cached: cached, output: u["output_tokens"] as? Int ?? 0)
+            return (parts.compactMap { $0["text"] as? String }.joined(), usage)
 
         case .openaiAPI:
             guard let key, !key.isEmpty else { throw AgentError(message: "Сначала вставьте API-ключ OpenAI.") }
@@ -210,7 +270,8 @@ enum AgentIO {
             req.timeoutInterval = 180
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
             req.setValue("application/json", forHTTPHeaderField: "content-type")
-            let body: [String: Any] = ["model": model, "messages": [["role": "user", "content": prompt]]]
+            var body: [String: Any] = ["model": model, "messages": [["role": "user", "content": prompt]]]
+            if maxOutput < 4096 { body["max_completion_tokens"] = max(maxOutput, 1500) }   // у reasoning-моделей часть лимита уходит на «мысли»
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -219,7 +280,9 @@ enum AgentIO {
                 throw AgentError(message: "OpenAI API: \(msg)")
             }
             let choice = (json?["choices"] as? [[String: Any]])?.first
-            return ((choice?["message"] as? [String: Any])?["content"] as? String) ?? ""
+            let u = json?["usage"] as? [String: Any] ?? [:]
+            let usage = TokenUsage(input: u["prompt_tokens"] as? Int ?? 0, output: u["completion_tokens"] as? Int ?? 0)
+            return (((choice?["message"] as? [String: Any])?["content"] as? String) ?? "", usage)
         }
     }
 
@@ -275,13 +338,16 @@ final class AIState: ObservableObject {
     @Published var suggestions: [Suggestion] = []
     @Published var error: String?
     @Published var finished = false
+    @Published var ask: AskState?     // вопрос «Что в этой папке?»
+    var askTask: Task<Void, Never>?
+    @Published var answers: [String: String] = [:]   // path → ответ «Что в этой папке?» (показываем в хинте плитки)
     /// ИИ-режим включён: главное окно показывает только то, что агент советует удалить.
     @Published var active = false
     @Published private(set) var scopeID: UUID?
     @Published private(set) var marks: [UUID: Suggestion] = [:]
 
     private var task: Task<Void, Never>?
-    private var shellPATH = ""
+    var shellPATH = ""
 
     init() {
         let a = AgentKind(rawValue: UserDefaults.standard.string(forKey: "agent") ?? "") ?? .claudeCLI
