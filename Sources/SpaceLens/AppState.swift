@@ -49,6 +49,7 @@ final class AppState: ObservableObject {
     @Published var lastSync: Date?
     @Published var syncNote = ""
     @Published var saving = false
+    @Published var topMode = false      // список «Топ-50 крупных папок» вместо карты
 
     // настройки
     let order = TileOrder()
@@ -284,7 +285,7 @@ final class AppState: ObservableObject {
 
     func zoom(to node: FileNode) {
         guard node.isDir, !node.isAggregate, !scanning else { return }
-        ai.active = false
+        ai.active = false; topMode = false
         withAnimation(.spring(response: 0.45, dampingFraction: 0.88)) {
             current = node
             selected = nil
@@ -303,7 +304,7 @@ final class AppState: ObservableObject {
     }
 
     func focus(_ n: FileNode) {
-        ai.active = false
+        ai.active = false; topMode = false
         if let p = n.parent {
             withAnimation(.spring(response: 0.45, dampingFraction: 0.88)) { current = p }
         }
@@ -312,9 +313,31 @@ final class AppState: ObservableObject {
 
     // MARK: ИИ-режим
 
+    func toggleTop() {
+        if topMode { topMode = false; return }
+        guard root != nil, !busy else { return }
+        ai.active = false; selected = nil
+        topMode = true
+    }
+
+    /// Папку (или файл — тогда его папку) перетащили из Finder: если она уже в индексе — открываем сразу, иначе сканируем.
+    func open(dropped url: URL) {
+        var u = url.standardizedFileURL
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: u.path, isDirectory: &isDir) else { return }
+        if !isDir.boolValue { u.deleteLastPathComponent() }
+        ai.active = false; topMode = false
+        if !scanning, let n = node(forPath: u.path), n.isDir, !n.isAggregate, !n.children.isEmpty {
+            zoom(to: n)
+        } else {
+            scan(u)
+        }
+    }
+
     func toggleAI() {
         if ai.active { ai.active = false; return }
         guard root != nil, !busy else { return }
+        topMode = false
         ai.active = true
         selected = nil
         if ai.isReady && !(ai.finished && ai.scopeID == current?.id) && !ai.running { ai.analyze() }

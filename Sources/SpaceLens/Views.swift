@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 // MARK: - Базовые элементы стиля
 
@@ -98,6 +99,7 @@ struct RiskChip: View {
 struct ContentView: View {
     @EnvironmentObject var app: AppState
     @EnvironmentObject var ai: AIState
+    @State private var dropTarget = false
 
     var body: some View {
         ZStack {
@@ -112,6 +114,8 @@ struct ContentView: View {
                             if app.scanning { ScanningView() } else { WelcomeView() }
                         } else if ai.active {
                             AIMapView()
+                        } else if app.topMode {
+                            TopFoldersView()
                         } else {
                             TreemapView().allowsHitTesting(!app.scanning)
                         }
@@ -134,6 +138,14 @@ struct ContentView: View {
             .padding(.top, 34).padding(.bottom, 14).padding(.horizontal, 14)
         }
         .ignoresSafeArea()
+        .overlay { if dropTarget { DropHint().padding(.top, 34).padding(.bottom, 14).padding(.horizontal, 14) } }
+        .onDrop(of: [.fileURL], isTargeted: $dropTarget) { providers in
+            guard let p = providers.first else { return false }
+            _ = p.loadObject(ofClass: URL.self) { url, _ in
+                if let url { DispatchQueue.main.async { app.open(dropped: url) } }
+            }
+            return true
+        }
         .sheet(item: $app.review) { req in ReviewSheet(nodes: req.nodes) }
     }
 }
@@ -180,8 +192,8 @@ struct TopBar: View {
             .menuStyle(.borderlessButton).fixedSize()
 
             if app.current != nil {
-                Button { ai.active ? (ai.active = false) : app.up() } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(.plain).disabled(!ai.active && app.current?.parent == nil)
+                Button { if ai.active { ai.active = false } else if app.topMode { app.topMode = false } else { app.up() } } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(.plain).disabled(!ai.active && !app.topMode && app.current?.parent == nil)
                 Breadcrumbs()
             }
             Spacer(minLength: 8)
@@ -201,6 +213,18 @@ struct TopBar: View {
                     }
                     .buttonStyle(.plain).disabled(app.busy)
                     .help("Рекомендации ИИ: что можно удалить")
+                }
+                if app.root != nil {
+                    Button { app.toggleTop() } label: {
+                        Image(systemName: "list.number")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(app.topMode ? Color.white : Color.primary)
+                            .frame(width: 30, height: 30)
+                            .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(app.topMode ? Color.accentColor : Color.primary.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain).disabled(app.busy)
+                    .help("Топ-50 крупных папок")
                 }
                 IconButton(symbol: "arrow.triangle.2.circlepath", help: app.rescanHelp) { app.rescan() }
                     .disabled(app.scanning)
