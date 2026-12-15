@@ -17,6 +17,12 @@ struct SpaceLensApp: App {
                     NSApp.activate(ignoringOtherApps: true)
                     app.ai.detect()
                     let args = CommandLine.arguments
+                    if let i = args.firstIndex(of: "--peek-test"), i + 1 < args.count {   // отладка: что прочитает «Что в этой папке?»
+                        let n = FileNode(url: URL(fileURLWithPath: args[i + 1]), isDir: true)
+                        let (t, files) = FolderPeek.read(n)
+                        print("FILES:", files, "CHARS:", t.count); print(t.prefix(1500)); fflush(stdout)
+                        NSApp.terminate(nil); return
+                    }
                     if args.contains("--render-demo") {
                         Task { @MainActor in await DemoRenderer.run(args: args, app: app) }
                         return
